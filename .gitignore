@@ -1,0 +1,6 @@
+dist/
+*.exe
+*.jsonl
+*.summary.json
+*.pdf
+runs/
