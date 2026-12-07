@@ -12,11 +12,14 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -39,6 +42,8 @@ type Config struct {
 	Pairs      int     `json:"pairs_per_chunk"`
 	ChunkWords int     `json:"chunk_words"`
 	Retries    int     `json:"retries"`
+	Workers    int     `json:"workers"`
+	Math       bool    `json:"math"`
 }
 
 type Summary struct {
@@ -52,6 +57,9 @@ type Summary struct {
 	DropReasons   map[string]int `json:"drop_reasons"`
 	TotalSeconds  float64        `json:"total_seconds"`
 	SecondsPerChk float64        `json:"seconds_per_chunk"`
+	AvgChunkSecs  float64        `json:"avg_chunk_seconds"`
+	ChunksPerMin  float64        `json:"chunks_per_minute"`
+	Interrupted   bool           `json:"interrupted"`
 	Started       time.Time      `json:"started"`
 }
 
@@ -108,6 +116,27 @@ var (
 	referenceRe   = regexp.MustCompile(`(?i)\b(eq|eqs|equation|equations|fig|figure|page)\b\.?\s*\(?\d+`)
 )
 
+type job struct {
+	id    int
+	chunk []string
+}
+
+type result struct {
+	id      int
+	pairs   []QA
+	err     error
+	elapsed time.Duration
+}
+
+func worker(ctx context.Context, cfg Config, title string, jobs <-chan job, results chan<- result, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for j := range jobs {
+		start := time.Now()
+		pairs, err := generatePairs(ctx, cfg, j.chunk, title)
+		results <- result{id: j.id, pairs: pairs, err: err, elapsed: time.Since(start)}
+	}
+}
+
 func main() {
 	cfg := parseFlags()
 
@@ -132,8 +161,8 @@ func main() {
 	droppedPath := outBase + ".dropped.jsonl"
 	summaryPath := outBase + ".summary.json"
 
-	fmt.Printf("model=%s host=%s temp=%.2f pairs=%d chunk-words=%d retries=%d\n",
-		cfg.Model, cfg.Host, cfg.Temp, cfg.Pairs, cfg.ChunkWords, cfg.Retries)
+	fmt.Printf("model=%s host=%s temp=%.2f pairs=%d chunk-words=%d retries=%d workers=%d math=%t\n",
+		cfg.Model, cfg.Host, cfg.Temp, cfg.Pairs, cfg.ChunkWords, cfg.Retries, cfg.Workers, cfg.Math)
 
 	if err := checkModel(cfg.Host, cfg.Model); err != nil {
 		log.Fatal(err)
@@ -164,49 +193,104 @@ func main() {
 	}
 	defer droppedFile.Close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	jobs := make(chan job)
+	results := make(chan result)
+
+	go func() {
+		defer close(jobs)
+		for i, c := range chunks {
+			select {
+			case jobs <- job{id: i, chunk: c}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < cfg.Workers; w++ {
+		wg.Add(1)
+		go worker(ctx, cfg, title, jobs, results, &wg)
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
 	seen := map[string]bool{}
 	reasons := map[string]int{}
 	kept, dropped, failed := 0, 0, 0
+	var chunkTime time.Duration
+	pending := map[int]result{}
+	next, done, processed := 0, 0, 0
 	start := time.Now()
 
-	for i, chunk := range chunks {
-		chunkStart := time.Now()
-		pairs, err := generatePairs(context.Background(), cfg, chunk, title)
-		elapsed := time.Since(chunkStart).Round(100 * time.Millisecond)
-		if err != nil {
-			failed++
-			fmt.Printf("[%d/%d] chunk %d failed after %s: %v\n", i+1, len(chunks), i, elapsed, err)
-			continue
-		}
+	for r := range results {
+		done++
+		chunkTime += r.elapsed
+		pending[r.id] = r
 
-		chunkKept := 0
-		for _, p := range pairs {
-			rec := Record{Question: p.Question, Answer: p.Answer, Source: source, ChunkID: i}
-			if reason := checkPair(p, seen); reason != "" {
-				dropped++
-				reasons[reason]++
-				_ = droppedW.Encode(Dropped{Record: rec, Reason: reason})
+		for {
+			res, ok := pending[next]
+			if !ok {
+				break
+			}
+			delete(pending, next)
+			next++
+
+			elapsed := res.elapsed.Round(100 * time.Millisecond)
+			if res.err != nil && ctx.Err() != nil {
 				continue
 			}
-			kept++
-			chunkKept++
-			_ = keptW.Encode(rec)
+			processed++
+			if res.err != nil {
+				failed++
+				fmt.Printf("[%d/%d] chunk %d failed after %s: %v\n", done, len(chunks), res.id, elapsed, res.err)
+				continue
+			}
+
+			chunkKept := 0
+			for _, p := range res.pairs {
+				rec := Record{Question: p.Question, Answer: p.Answer, Source: source, ChunkID: res.id}
+				if reason := checkPair(p, seen, cfg.Math); reason != "" {
+					dropped++
+					reasons[reason]++
+					_ = droppedW.Encode(Dropped{Record: rec, Reason: reason})
+					continue
+				}
+				kept++
+				chunkKept++
+				_ = keptW.Encode(rec)
+			}
+			fmt.Printf("[%d/%d] chunk %d: %d kept, %d dropped (%s)\n", done, len(chunks), res.id, chunkKept, len(res.pairs)-chunkKept, elapsed)
 		}
-		fmt.Printf("[%d/%d] chunk %d: %d kept, %d dropped (%s)\n", i+1, len(chunks), i, chunkKept, len(pairs)-chunkKept, elapsed)
 	}
 
 	total := time.Since(start)
+	interrupted := ctx.Err() != nil
+	if interrupted {
+		fmt.Printf("\ninterrupted: saved %d of %d chunks\n", processed, len(chunks))
+	}
 	sum := Summary{
-		Config:        cfg,
-		Words:         len(words),
-		Chunks:        len(chunks),
-		ChunksFailed:  failed,
-		Kept:          kept,
-		Dropped:       dropped,
-		DropReasons:   reasons,
-		TotalSeconds:  total.Seconds(),
-		SecondsPerChk: total.Seconds() / float64(len(chunks)),
-		Started:       start,
+		Config:       cfg,
+		Words:        len(words),
+		Chunks:       processed,
+		ChunksFailed: failed,
+		Kept:         kept,
+		Dropped:      dropped,
+		DropReasons:  reasons,
+		TotalSeconds: total.Seconds(),
+		Interrupted:  interrupted,
+		Started:      start,
+	}
+	if processed > 0 {
+		sum.SecondsPerChk = total.Seconds() / float64(processed)
+		sum.AvgChunkSecs = chunkTime.Seconds() / float64(done)
+		sum.ChunksPerMin = float64(processed) / total.Minutes()
 	}
 	if kept+dropped > 0 {
 		sum.KeepRate = float64(kept) / float64(kept+dropped)
@@ -227,6 +311,8 @@ func parseFlags() Config {
 	flag.IntVar(&cfg.Pairs, "n", 4, "question-answer pairs per chunk, 1 to 20")
 	flag.IntVar(&cfg.ChunkWords, "chunk-words", 800, "target words per chunk, 100 to 4000")
 	flag.IntVar(&cfg.Retries, "retries", 2, "retries per chunk, 0 to 10")
+	flag.IntVar(&cfg.Workers, "workers", 2, "chunks processed at once, 1 to 32 (match OLLAMA_NUM_PARALLEL)")
+	flag.BoolVar(&cfg.Math, "math", true, "allow LaTeX math in questions and answers (-math=false for plain words only)")
 	flag.Parse()
 
 	cfg.In = strings.Trim(strings.TrimSpace(cfg.In), `"'`)
@@ -248,6 +334,9 @@ func parseFlags() Config {
 	}
 	if cfg.Retries < 0 || cfg.Retries > 10 {
 		problems = append(problems, "-retries must be between 0 and 10")
+	}
+	if cfg.Workers < 1 || cfg.Workers > 32 {
+		problems = append(problems, "-workers must be between 1 and 32")
 	}
 	if len(problems) > 0 {
 		for _, p := range problems {
@@ -309,7 +398,7 @@ func createJSONL(path string) (*os.File, *json.Encoder, error) {
 func printStats(sum Summary, droppedPath, summaryPath string) {
 	ok := sum.Chunks - sum.ChunksFailed
 	fmt.Printf("\n--- summary ---\n")
-	fmt.Printf("model: %s (temp %.2f, %d pairs/chunk, %d words/chunk)\n", sum.Config.Model, sum.Config.Temp, sum.Config.Pairs, sum.Config.ChunkWords)
+	fmt.Printf("model: %s (temp %.2f, %d pairs/chunk, %d words/chunk, %d workers, math %t)\n", sum.Config.Model, sum.Config.Temp, sum.Config.Pairs, sum.Config.ChunkWords, sum.Config.Workers, sum.Config.Math)
 	fmt.Printf("chunks: %d ok, %d failed\n", ok, sum.ChunksFailed)
 	if sum.Kept+sum.Dropped > 0 {
 		fmt.Printf("pairs: %d kept, %d dropped (%.0f%% keep rate)\n", sum.Kept, sum.Dropped, 100*sum.KeepRate)
@@ -323,12 +412,13 @@ func printStats(sum Summary, droppedPath, summaryPath string) {
 		fmt.Printf("  dropped %d: %s\n", sum.DropReasons[k], k)
 	}
 	if ok > 0 {
-		fmt.Printf("time: %s total, %.1fs per chunk\n", time.Duration(sum.TotalSeconds*float64(time.Second)).Round(time.Second), sum.SecondsPerChk)
+		fmt.Printf("time: %s total, %.1f chunks/min, %.1fs per chunk overall, %.1fs average per request\n",
+			time.Duration(sum.TotalSeconds*float64(time.Second)).Round(time.Second), sum.ChunksPerMin, sum.SecondsPerChk, sum.AvgChunkSecs)
 	}
 	fmt.Printf("output: %s (kept), %s (dropped), %s (summary)\n", sum.Config.Out, droppedPath, summaryPath)
 }
 
-func checkPair(p QA, seen map[string]bool) string {
+func checkPair(p QA, seen map[string]bool, math bool) string {
 	q := strings.TrimSpace(p.Question)
 	a := strings.TrimSpace(p.Answer)
 
@@ -346,6 +436,9 @@ func checkPair(p QA, seen map[string]bool) string {
 	}
 	if referenceRe.MatchString(q) {
 		return "question references an equation, figure or page"
+	}
+	if math && (!balancedLatex(q) || !balancedLatex(a)) {
+		return "broken LaTeX (unbalanced $ or braces)"
 	}
 	if len(strings.Fields(q)) < minQuestionWords {
 		return "question too short"
@@ -370,6 +463,74 @@ func hasControlChars(s string) bool {
 	return false
 }
 
+func balancedLatex(s string) bool {
+	dollars, depth := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '$':
+			dollars++
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return dollars%2 == 0 && depth == 0
+}
+
+func repairEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\\' {
+			b.WriteByte(c)
+			continue
+		}
+		if i+1 >= len(s) {
+			b.WriteString(`\\`)
+			continue
+		}
+		next := s[i+1]
+		switch {
+		case next == '\\' || next == '"' || next == '/':
+			b.WriteByte(c)
+			b.WriteByte(next)
+			i++
+		case strings.IndexByte("bfnrt", next) >= 0 && !(i+2 < len(s) && isASCIILetter(s[i+2])):
+			b.WriteByte(c)
+			b.WriteByte(next)
+			i++
+		case next == 'u' && i+5 < len(s) && isHex(s[i+2:i+6]):
+			b.WriteByte(c)
+			b.WriteByte(next)
+			i++
+		default:
+			b.WriteString(`\\`)
+		}
+	}
+	return b.String()
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func normalize(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {
@@ -384,14 +545,18 @@ func generatePairs(ctx context.Context, cfg Config, chunk []string, title string
 	var lastErr error
 	for attempt := 0; attempt <= cfg.Retries; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * time.Second)
+			select {
+			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		content, err := SendRequest(ctx, cfg, chunk, title)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		pairs, err := parsePairs(content)
+		pairs, err := parsePairs(content, cfg.Math)
 		if err != nil {
 			lastErr = err
 			continue
@@ -401,11 +566,19 @@ func generatePairs(ctx context.Context, cfg Config, chunk []string, title string
 	return nil, lastErr
 }
 
-func parsePairs(content string) ([]QA, error) {
+func parsePairs(content string, math bool) ([]QA, error) {
 	var parsed struct {
 		Pairs []QA `json:"pairs"`
 	}
-	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
+	text := content
+	if math {
+		text = repairEscapes(content)
+	}
+	err := json.Unmarshal([]byte(text), &parsed)
+	if err != nil && math {
+		err = json.Unmarshal([]byte(content), &parsed)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("model reply was not valid JSON: %w", err)
 	}
 	if len(parsed.Pairs) == 0 {
@@ -502,7 +675,19 @@ func titleFromPath(path string) string {
 	return strings.Join(strings.Fields(name), " ")
 }
 
-func constructPrompt(chunk []string, title string, n int) string {
+const plainMathRules = `- Do not ask questions whose answer is an equation, a formula or the result of a calculation. Ask about ideas, causes, effects and how things work instead.
+- Do not use LaTeX. Write any math in plain words.`
+
+const latexMathRules = `- Write math in LaTeX inside $...$, for example $E = mc^2$.
+- Inside the JSON strings, write every LaTeX backslash as a double backslash, for example $\\frac{a}{b}$.
+- Copy formulas exactly as they appear in the passage. Do not derive, simplify or calculate new ones.
+- If a formula in the passage looks garbled or incomplete, ask about the idea behind it instead of the formula itself.`
+
+func constructPrompt(chunk []string, title string, n int, math bool) string {
+	mathRules := plainMathRules
+	if math {
+		mathRules = latexMathRules
+	}
 	return `Write ` + strconv.Itoa(n) + ` question-answer pairs about the passage below, which comes from "` + title + `".
 
 Rules:
@@ -512,8 +697,7 @@ Rules:
 - Name the work in the question when the question would be unclear without it, e.g. "In ` + title + `, why does ...?"
 - Ask about one thing per question.
 - Each answer must directly answer its question. If the passage does not give the answer, do not ask that question.
-- Do not ask questions whose answer is an equation, a formula or the result of a calculation. Ask about ideas, causes, effects and how things work instead.
-- Do not use LaTeX. Write any math in plain words.
+` + mathRules + `
 - Write questions in plain, natural English, the way a teacher would ask them.
 - Keep answers short: one or two sentences.
 - Mix question types: factual, why/how, and inference.
@@ -566,7 +750,7 @@ func checkModel(url, model string) error {
 }
 
 func SendRequest(ctx context.Context, cfg Config, chunk []string, title string) (string, error) {
-	jsonReq, err := jsonRequest(constructPrompt(chunk, title, cfg.Pairs), cfg.Model, false, "json", false, cfg.Temp)
+	jsonReq, err := jsonRequest(constructPrompt(chunk, title, cfg.Pairs, cfg.Math), cfg.Model, false, "json", false, cfg.Temp)
 	if err != nil {
 		return "", err
 	}

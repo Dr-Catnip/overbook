@@ -11,14 +11,15 @@ Written in Go, so it builds to a single binary for Windows, Linux and macOS.
 ## How it works
 
 ```
- PDF ──► extract text ──► split into chunks ──► local LLM (Ollama) ──► quality filters ──► JSONL dataset
+ PDF ──► extract text ──► split into chunks ──► worker pool ──► local LLM (Ollama) ──► quality filters ──► JSONL dataset
 ```
 
 1. **Extract:** reads the PDF's text in pure Go (no external tools like poppler needed).
 2. **Chunk:** splits the text into pieces of about 800 words (configurable), ending on a sentence boundary (`.` `!` `?`, including closing quotes and brackets). Hard caps on both words and characters keep every chunk inside the model's context window, even for scripts without punctuation or badly extracted PDFs where words run together.
-3. **Generate:** sends each chunk to a local model with a prompt that keeps questions grounded in the text, self-contained, about one thing each, and focused on ideas rather than formulas. The model replies in structured JSON at a low temperature for consistent results. Failed or malformed replies are retried.
-4. **Filter:** every pair goes through quality checks (see below). Kept pairs go to the dataset; dropped pairs go to a separate file with the reason, so the filters themselves can be audited.
-5. **Report:** prints a per-chunk progress line and a summary, and writes the same numbers to a JSON file for comparing runs.
+3. **Generate:** a pool of workers sends chunks to a local model in parallel, with a prompt that keeps questions grounded in the text, self-contained and about one thing each. The model replies in structured JSON at a low temperature for consistent results. Failed or malformed replies are retried, and results are written in book order no matter which worker finishes first.
+4. **Math:** in math mode (the default), the model writes formulas in LaTeX and is told to copy them exactly from the text, never derive or calculate new ones. Broken LaTeX escapes in the model's JSON (like `\beta` turning into a backspace) are repaired before parsing.
+5. **Filter:** every pair goes through quality checks (see below). Kept pairs go to the dataset; dropped pairs go to a separate file with the reason, so the filters themselves can be audited.
+6. **Report:** prints a per-chunk progress line and a summary (including chunks per minute), and writes the same numbers to a JSON file for comparing runs.
 
 ## Quality filters
 
@@ -32,17 +33,20 @@ A pair is dropped if it:
 | References an equation, figure or page number in the question | the reader won't have "Equation (9)" |
 | Has a question under 5 words or an answer under 3 | catches junk like "Why?" |
 | Repeats an earlier question | removes duplicates, ignoring case and punctuation |
+| Has unbalanced `$` or `{}` (math mode) | catches truncated formulas like `$\frac{1}{2$` |
 
 ### Results
 
 Measured on a 25-page physics chapter (`gemma4:e4b`, 5 chunks, 20 pairs per run):
 
-| | Before prompt + filter work | After |
-|---|---|---|
-| Clean pairs (hand-reviewed) | 68% | 85% |
-| Factually wrong pairs | 18% | 0% |
-| Broken LaTeX in output | most chunks | none |
-| Speed | — | 4.8 s per chunk |
+| | Before prompt + filter work | Plain-words mode | Math mode |
+|---|---|---|---|
+| Clean pairs (hand-reviewed) | 68% | 85% | 88% |
+| Factually wrong pairs | 18% | 0% | 0% |
+| Broken LaTeX in output | most chunks | none (no LaTeX) | none (repaired) |
+| Correct formulas in answers | 0 of 5 | n/a | all kept formulas matched the source |
+
+Single runs on one GPU with one worker; treat them as early results, not benchmarks.
 
 ### Example output
 
@@ -53,6 +57,14 @@ Measured on a 25-page physics chapter (`gemma4:e4b`, 5 chunks, 20 pairs per run)
 {"question":"What must be induced to achieve a net tunneling current in STM?","answer":"It is necessary to induce an asymmetry so that the tunneling current from the sample surface to the probe is not cancelled by an opposite tunneling current from the probe to the surface.","source":"tunneling.pdf","chunk_id":4}
 {"question":"How do vibrations affect the ability to achieve good tunneling in STM?","answer":"Typical vibration amplitudes are about one micron, which is much larger than the required gap of approximately zero point one nanometer for good tunneling.","source":"tunneling.pdf","chunk_id":4}
 ```
+
+In math mode, formulas come through as LaTeX:
+
+```json
+{"question":"What is the reflection coefficient $R$ equivalent to in terms of the reflected current $J_r$ and the incident current $J_i$ in tunneling?","answer":"The reflection coefficient $R$ is equivalent to $R=|J_r|/|J_i|$ where $J_r$ is the reflected current due to the $\\exp(-ikx)$ piece and $J_i$ is the incident current due to the $\\exp(ikx)$ piece.","source":"tunneling.pdf","chunk_id":1}
+```
+
+Backslashes appear doubled (`\\exp`) because that's how JSON stores a single backslash; any JSON reader gives you `\exp`.
 
 ---
 
@@ -84,19 +96,21 @@ overbook -in book.pdf
 ```
 
 ```
-model=gemma4:e4b host=http://localhost:11434 temp=0.30 pairs=4 chunk-words=800 retries=2
+model=gemma4:e4b host=http://localhost:11434 temp=0.30 pairs=4 chunk-words=800 retries=2 workers=2 math=true
 "tunneling": 173 words -> 5 chunks
-[1/5] chunk 0: 4 kept, 0 dropped (4.2s)
-[2/5] chunk 1: 4 kept, 0 dropped (5.6s)
-[3/5] chunk 2: 4 kept, 0 dropped (4.9s)
-[4/5] chunk 3: 4 kept, 0 dropped (4.8s)
-[5/5] chunk 4: 4 kept, 0 dropped (4.4s)
+[1/5] chunk 0: 4 kept, 0 dropped (19.9s)
+[2/5] chunk 1: 4 kept, 0 dropped (25.8s)
+[3/5] chunk 2: 2 kept, 2 dropped (11.4s)
+[4/5] chunk 3: 3 kept, 1 dropped (10.8s)
+[5/5] chunk 4: 4 kept, 0 dropped (9.5s)
 
 --- summary ---
-model: gemma4:e4b (temp 0.30, 4 pairs/chunk, 800 words/chunk)
+model: gemma4:e4b (temp 0.30, 4 pairs/chunk, 800 words/chunk, 2 workers, math true)
 chunks: 5 ok, 0 failed
-pairs: 20 kept, 0 dropped (100% keep rate)
-time: 24s total, 4.8s per chunk
+pairs: 17 kept, 3 dropped (85% keep rate)
+  dropped 2: mentions the passage
+  dropped 1: question references an equation, figure or page
+time: 41s total, 7.3 chunks/min, 8.2s per chunk overall, 15.5s average per request
 output: tunneling.qa.jsonl (kept), tunneling.dropped.jsonl (dropped), tunneling.summary.json (summary)
 ```
 
@@ -114,6 +128,20 @@ Run without `-in` and it asks for the file path instead.
 | `-n` | `4` | question-answer pairs per chunk, 1 to 20 |
 | `-chunk-words` | `800` | target words per chunk, 100 to 4000 |
 | `-retries` | `2` | retries per chunk on errors or bad JSON, 0 to 10 |
+| `-workers` | `2` | chunks processed at once, 1 to 32 |
+| `-math` | `true` | LaTeX math in questions and answers; `-math=false` for plain words only (better for novels) |
+
+### Parallel processing
+
+More workers only help if Ollama is allowed to run requests in parallel. Set `OLLAMA_NUM_PARALLEL` before starting Ollama, and match `-workers` to it:
+
+```
+OLLAMA_NUM_PARALLEL=4 ollama serve          # Linux / macOS
+$env:OLLAMA_NUM_PARALLEL="4"; ollama serve  # Windows PowerShell
+overbook -in book.pdf -workers 4
+```
+
+With the default (one request at a time), extra workers just queue up. Each parallel request uses extra GPU memory, so lower the number if the model starts spilling onto the CPU (`ollama ps` shows this).
 
 Example, comparing a bigger model into its own folder:
 
@@ -159,7 +187,8 @@ Bigger models write noticeably better questions but are slower per chunk.
 - [x] Quality filters, with dropped pairs and reasons saved
 - [x] JSONL output and run summaries
 - [x] Command-line options (model, host, temperature, pairs, chunk size, output)
-- [ ] Concurrent processing with a goroutine worker pool
+- [x] Concurrent processing with a goroutine worker pool
+- [x] Math support: LaTeX output, escape repair, formula filters
 - [ ] Benchmarks across cloud GPUs and model sizes
 - [ ] Rebuild line breaks from text positions for cleaner extraction
 - [ ] Grounding check: catch answers that misuse facts from the chunk
@@ -172,6 +201,8 @@ Bigger models write noticeably better questions but are slower per chunk.
 - **Scanned PDFs** (images of pages) contain no text layer and aren't supported yet.
 - **Words can run together** during extraction, especially in LaTeX-made PDFs and screenplays. The model copes surprisingly well, but it can occasionally turn glued text (like a page number stuck to a formula) into a wrong fact.
 - **Some errors pass every filter**, such as an answer that misuses real numbers from the text. A grounding check is planned.
+- **Math mode can produce malformed but balanced LaTeX**, such as a fraction with an empty denominator.
+- **Math mode drops text with a single `$`**, so use `-math=false` for books that mention prices.
 
 ---
 
